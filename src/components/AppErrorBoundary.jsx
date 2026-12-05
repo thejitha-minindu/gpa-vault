@@ -1,5 +1,9 @@
 import React from 'react';
+import { AlertTriangle, RotateCcw } from 'lucide-react';
 import VaultLogo from './VaultLogo';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { Alert, AlertDescription } from './ui/alert';
 
 export default class AppErrorBoundary extends React.Component {
   constructor(props) {
@@ -15,27 +19,43 @@ export default class AppErrorBoundary extends React.Component {
     if (!this.state.error) return this.props.children;
 
     return (
-      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#0d1117', color: '#e8e0d0', fontFamily: 'DM Sans, sans-serif', padding: 20 }}>
-        <div style={{ maxWidth: 460, background: '#161b27', border: '1px solid rgba(255,255,255,0.08)', borderRadius: 14, padding: 22 }}>
-          <div style={{ marginBottom: 14 }}>
-            <VaultLogo size={36} theme={{ isDark: true, accent: '#e8b84b', text: '#e8e0d0', sub: '#8896b0' }} />
-          </div>
-          <h1 style={{ margin: '0 0 8px', fontSize: 20 }}>GPA Vault could not load</h1>
-          <p style={{ margin: '0 0 14px', color: '#8896b0', fontSize: 14 }}>Refresh the page. If it happens again, clear the saved GPA Vault data in this browser and sign in again.</p>
-          <button
-            type="button"
-            onClick={() => {
-              Object.keys(localStorage)
-                .filter(key => key.startsWith('gpa-vault'))
-                .forEach(key => localStorage.removeItem(key));
-              window.location.reload();
-            }}
-            style={{ marginBottom: 14, padding: '9px 12px', border: 'none', borderRadius: 8, background: '#e8b84b', color: '#0d1117', fontWeight: 700, cursor: 'pointer' }}
-          >
-            Clear saved data and reload
-          </button>
-          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', color: '#fca5a5', fontSize: 12 }}>{this.state.error.message}</pre>
-        </div>
+      <div className="dark min-h-screen grid place-items-center bg-background text-foreground p-5">
+        <Card className="w-full max-w-md border-border/80 shadow-2xl">
+          <CardHeader className="space-y-4">
+            <VaultLogo
+              size={36}
+              theme={{ isDark: true, accent: '#e8b84b', text: '#e8e0d0', sub: '#8896b0' }}
+            />
+            <div className="space-y-1.5">
+              <CardTitle className="text-base font-semibold">GPA Vault could not load</CardTitle>
+              <CardDescription>
+                Refresh the page. If the issue persists, reset cached browser data and sign in again.
+              </CardDescription>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Button
+              type="button"
+              className="w-full"
+              onClick={() => {
+                Object.keys(localStorage)
+                  .filter(key => key.startsWith('gpa-vault'))
+                  .forEach(key => localStorage.removeItem(key));
+                window.location.reload();
+              }}
+            >
+              <RotateCcw className="h-4 w-4" />
+              Clear saved data and reload
+            </Button>
+
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="font-mono text-xs whitespace-pre-wrap break-words">
+                {this.state.error.message}
+              </AlertDescription>
+            </Alert>
+          </CardContent>
+        </Card>
       </div>
     );
   }
