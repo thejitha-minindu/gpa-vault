@@ -7,32 +7,58 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
-// ── In-memory per-user rate limiter ──────────────────────────────────────────
+// ── In-memory per-user / per-IP rate limiter ─────────────────────────────────
 const rateMap = new Map<string, number[]>();
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX = 15;
+const AUTH_RATE_MAX = 15;
+const GUEST_RATE_MAX = 6;
 
-const checkRateLimit = (userId: string): boolean => {
+const checkRateLimit = (bucketKey: string, limit: number): boolean => {
   const now = Date.now();
-  const hits = (rateMap.get(userId) ?? []).filter(t => now - t < RATE_WINDOW_MS);
-  if (hits.length >= RATE_MAX) return false;
+  const hits = (rateMap.get(bucketKey) ?? []).filter(t => now - t < RATE_WINDOW_MS);
+  if (hits.length >= limit) return false;
   hits.push(now);
-  rateMap.set(userId, hits);
+  rateMap.set(bucketKey, hits);
   return true;
 };
 
-const extractUserId = (req: Request): string => {
+/**
+ * Verifies the caller's Supabase JWT against Supabase Auth so rate limiting
+ * applies per authenticated user rather than trusting an unsigned JWT decode
+ * or collapsing everyone into a shared 'anon' bucket.
+ */
+const resolveCallerBucket = async (req: Request): Promise<{ key: string; limit: number }> => {
   const authHeader = req.headers.get('Authorization') ?? '';
-  const jwt = authHeader.replace('Bearer ', '');
-  try {
-    const payload = JSON.parse(atob(jwt.split('.')[1] ?? ''));
-    return payload.sub ?? 'anon';
-  } catch {
-    return 'anon';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  const supabaseUrl = Deno.env.get('SUPABASE_URL');
+  const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
+
+  if (token && supabaseUrl && supabaseAnonKey && token !== supabaseAnonKey) {
+    try {
+      const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          apikey: supabaseAnonKey,
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (userRes.ok) {
+        const user = await userRes.json();
+        if (user?.id) {
+          return { key: `user:${user.id}`, limit: AUTH_RATE_MAX };
+        }
+      }
+    } catch (err: any) {
+      console.warn('Auth verification skipped/failed:', err?.message);
+    }
   }
+
+  const forwarded = req.headers.get('x-forwarded-for') ?? req.headers.get('cf-connecting-ip') ?? '';
+  const ip = forwarded.split(',')[0]?.trim() || 'anon';
+  return { key: `guest:${ip}`, limit: GUEST_RATE_MAX };
 };
 
-// ── Schema Definition ─────────────────────────────────────────────────────────
+// ── Schema Definition ────────────────────────────────────────────────────────
 const courseSchema = (_grades: string[]) => ({
   type: 'object',
   properties: {
@@ -74,7 +100,6 @@ const buildPrompt = (allowedGrades: string[]) => [
 const callGemini = async (apiKey: string, prompt: string, schema: any, base64Image: string, mimeType: string) => {
   const trimmedKey = apiKey.trim();
 
-  // Modern Gemini models available for this API key
   const candidateModels = [
     'gemini-3.7-flash',
     'gemini-3.6-flash',
@@ -202,10 +227,10 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    // ── Rate limit ─────────────────────────────────────────────────────────
-    const userId = extractUserId(req);
-    if (!checkRateLimit(userId)) {
-      return new Response(JSON.stringify({ error: 'Too many requests, please slow down.' }), {
+    // ── Verified per-user / per-IP rate limit ──────────────────────────────
+    const bucket = await resolveCallerBucket(req);
+    if (!checkRateLimit(bucket.key, bucket.limit)) {
+      return new Response(JSON.stringify({ error: 'Too many requests, please wait a minute and try again.' }), {
         status: 429,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -215,13 +240,19 @@ Deno.serve(async (req: Request) => {
     try {
       reqBody = await req.json();
     } catch (_parseError) {
-      throw new Error('Failed to read request body. Image may be too large or corrupted.');
+      return new Response(JSON.stringify({ error: 'Failed to read request body. Image may be too large or corrupted.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
     const { imageBase64, mimeType = 'image/jpeg', allowedGrades = [] } = reqBody;
 
     if (!imageBase64 || !Array.isArray(allowedGrades)) {
-      throw new Error('Missing imageBase64 or allowedGrades.');
+      return new Response(JSON.stringify({ error: 'Missing imageBase64 or allowedGrades.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
     const geminiKey = Deno.env.get('GEMINI_API_KEY');
@@ -237,7 +268,6 @@ Deno.serve(async (req: Request) => {
     let parsedData = null;
     let aiError = null;
 
-    // Prioritize Gemini (fastest and structured output)
     if (geminiKey) {
       try {
         parsedData = await callGemini(geminiKey, prompt, schema, imageBase64, mimeType);
@@ -247,7 +277,6 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // Fallback to NVIDIA if Gemini was unavailable or failed
     if (!parsedData && nvidiaKey) {
       try {
         parsedData = await callNvidia(nvidiaKey, prompt, imageBase64, mimeType);
@@ -261,7 +290,6 @@ Deno.serve(async (req: Request) => {
       throw new Error(aiError?.message || 'AI vision analysis failed. Please try a clearer picture.');
     }
 
-    // Normalize courses structure
     let courses = [];
     if (Array.isArray(parsedData)) {
       courses = parsedData;
@@ -280,7 +308,7 @@ Deno.serve(async (req: Request) => {
   } catch (error: any) {
     return new Response(JSON.stringify({ error: error.message || String(error) }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 200,
+      status: 500,
     });
   }
 });

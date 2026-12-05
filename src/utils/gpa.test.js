@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   calcGPA,
+  calcTargetGPA,
+  calcWeightedCGPA,
   fmt,
   gColDyn,
+  getWeightedTotals,
   isNonGpaCourse,
   isNonGpaGrade,
   isPendingGrade,
+  mergeSemesters,
   NON_GPA_GRADE,
   normalizeSemesters,
   PENDING_GRADE,
@@ -371,5 +375,82 @@ describe('normalizeSemesters', () => {
   it('preserves pending grade on course', () => {
     const result = normalizeSemesters([{ name: 'S1', courses: [{ name: 'Math', credits: 3, grade: PENDING_GRADE }] }]);
     expect(result[0].courses[0].grade).toBe(PENDING_GRADE);
+  });
+});
+
+// ── Weighted CGPA, What-If & Target GPA parity ───────────────────────────────
+describe('calcWeightedCGPA & calcTargetGPA', () => {
+  const weightedSemesters = [
+    {
+      id: 's1',
+      name: 'Year 1',
+      weight: 0.2,
+      courses: [{ id: 'c1', name: 'Intro', credits: 10, grade: 'B' }], // 3.0 * 10 * 0.2 = 6 pts, 2 weighted cr
+    },
+    {
+      id: 's2',
+      name: 'Year 2',
+      weight: 0.8,
+      courses: [{ id: 'c2', name: 'Core', credits: 10, grade: 'A' }], // 4.0 * 10 * 0.8 = 32 pts, 8 weighted cr
+    },
+  ];
+
+  it('computes weighted CGPA respecting semester weights', () => {
+    // (6 + 32) / (2 + 8) = 38 / 10 = 3.80
+    expect(calcWeightedCGPA(weightedSemesters, SCALE_4_0)).toBeCloseTo(3.8, 5);
+  });
+
+  it('keeps projected CGPA identical to current CGPA when no hypothetical courses are added', () => {
+    const base = calcWeightedCGPA(weightedSemesters, SCALE_4_0);
+    const proj = calcWeightedCGPA(weightedSemesters, SCALE_4_0, { extraCourses: [] });
+    expect(proj).toBe(base);
+  });
+
+  it('adds hypothetical courses on top of weighted totals', () => {
+    // Existing: 38 pts / 10 wcr; Extra: 2 cr of B (3.0) at weight 1 => +6 pts / +2 cr => 44 / 12 = 3.6667
+    const proj = calcWeightedCGPA(weightedSemesters, SCALE_4_0, {
+      extraCourses: [{ name: 'Future', credits: 2, grade: 'B' }],
+    });
+    expect(proj).toBeCloseTo(44 / 12, 5);
+  });
+
+  it('includes prior GPA on the active scale without distorting 4.2 or percentage scales', () => {
+    const totals = getWeightedTotals([], SCALE_4_2, { priorGPA: '4.1', priorCreds: '20' });
+    expect(totals.weightedPoints).toBeCloseTo(82, 5);
+    expect(totals.weightedCredits).toBe(20);
+    expect(calcWeightedCGPA([], SCALE_4_2, { priorGPA: '4.1', priorCreds: '20' })).toBeCloseTo(4.1, 5);
+  });
+
+  it('solves target GPA using the same weighted totals as CGPA', () => {
+    // Existing: 38 pts / 10 wcr (3.80). Target 3.90 with 10 future credits at weight 1:
+    // needed = (3.90 * 20 - 38) / 10 = (78 - 38) / 10 = 4.00
+    const res = calcTargetGPA(weightedSemesters, SCALE_4_0, {
+      targetGPA: '3.9',
+      futureCredits: 10,
+    });
+    expect(res).toEqual({ neededAvg: 4, closest: 'A+', feasible: true });
+  });
+
+  it('flags unachievable targets above scale max', () => {
+    const res = calcTargetGPA(weightedSemesters, SCALE_4_0, {
+      targetGPA: '4.0',
+      futureCredits: 5,
+    });
+    expect(res.feasible).toBe(false);
+    expect(res.neededAvg).toBeGreaterThan(4.0);
+  });
+});
+
+// ── mergeSemesters ───────────────────────────────────────────────────────────
+describe('mergeSemesters', () => {
+  it('merges guest semesters into cloud semesters while avoiding duplicate IDs', () => {
+    const cloud = [{ id: 's1', name: 'Sem 1', weight: 1, courses: [{ id: 'c1', name: 'Math', credits: 3, grade: 'A' }] }];
+    const guest = [{ id: 's1', name: 'Guest Sem', weight: 1, courses: [{ id: 'c1', name: 'Physics', credits: 3, grade: 'B' }] }];
+    const merged = mergeSemesters(cloud, guest);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].id).toBe('s1');
+    expect(merged[1].id).not.toBe('s1');
+    expect(merged[1].courses[0].id).not.toBe('c1');
+    expect(merged[1].courses[0].name).toBe('Physics');
   });
 });

@@ -1,3 +1,5 @@
+-- GPA Vault Database Schema (Idempotent & Transactional Sync)
+
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   theme text not null default 'dark',
@@ -26,10 +28,15 @@ create table if not exists public.course_records (
   name text not null,
   credits numeric not null default 3,
   grade text not null,
+  is_non_gpa boolean not null default false,
   order_index integer not null default 0,
   updated_at timestamptz not null default now(),
   unique (user_id, local_id)
 );
+
+-- Safe migration for existing installations
+alter table public.course_records
+  add column if not exists is_non_gpa boolean not null default false;
 
 alter table public.profiles enable row level security;
 alter table public.semester_records enable row level security;
@@ -46,3 +53,116 @@ create policy "semester records are private" on public.semester_records
 drop policy if exists "course records are private" on public.course_records;
 create policy "course records are private" on public.course_records
   for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+-- Atomic transactional vault sync RPC (respects RLS via SECURITY INVOKER)
+create or replace function public.sync_user_vault(payload jsonb)
+returns void
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_now timestamptz := now();
+  v_sem jsonb;
+  v_course jsonb;
+  v_sem_db_id bigint;
+  v_sem_index integer := 0;
+  v_course_index integer := 0;
+  v_keep_sem_ids text[] := array[]::text[];
+  v_keep_course_ids text[] := array[]::text[];
+begin
+  if v_user_id is null then
+    raise exception 'Not authenticated';
+  end if;
+
+  -- 1. Upsert user preferences
+  insert into public.profiles (id, theme, scale_name, prior_gpa, prior_credits, updated_at)
+  values (
+    v_user_id,
+    coalesce(payload->>'theme', 'dark'),
+    coalesce(payload->>'scale_name', '4.2 Standard'),
+    case when nullif(payload->>'prior_gpa', '') is null then null else (payload->>'prior_gpa')::numeric end,
+    case when nullif(payload->>'prior_credits', '') is null then null else (payload->>'prior_credits')::numeric end,
+    v_now
+  )
+  on conflict (id) do update set
+    theme = excluded.theme,
+    scale_name = excluded.scale_name,
+    prior_gpa = excluded.prior_gpa,
+    prior_credits = excluded.prior_credits,
+    updated_at = v_now;
+
+  -- 2. Upsert semesters and courses inside the same transaction
+  for v_sem in
+    select value from jsonb_array_elements(coalesce(payload->'semesters', '[]'::jsonb))
+  loop
+    v_keep_sem_ids := array_append(v_keep_sem_ids, v_sem->>'id');
+
+    insert into public.semester_records (user_id, local_id, name, weight, order_index, updated_at)
+    values (
+      v_user_id,
+      v_sem->>'id',
+      coalesce(v_sem->>'name', 'Semester'),
+      greatest(coalesce((v_sem->>'weight')::numeric, 1), 0.1),
+      v_sem_index,
+      v_now
+    )
+    on conflict (user_id, local_id) do update set
+      name = excluded.name,
+      weight = excluded.weight,
+      order_index = excluded.order_index,
+      updated_at = v_now
+    returning id into v_sem_db_id;
+
+    v_course_index := 0;
+    for v_course in
+      select value from jsonb_array_elements(coalesce(v_sem->'courses', '[]'::jsonb))
+    loop
+      v_keep_course_ids := array_append(v_keep_course_ids, v_course->>'id');
+
+      insert into public.course_records (
+        user_id, semester_id, local_id, name, credits, grade, is_non_gpa, order_index, updated_at
+      )
+      values (
+        v_user_id,
+        v_sem_db_id,
+        v_course->>'id',
+        coalesce(v_course->>'name', ''),
+        coalesce((v_course->>'credits')::numeric, 3),
+        coalesce(v_course->>'grade', ''),
+        coalesce((v_course->>'isNonGpa')::boolean, false),
+        v_course_index,
+        v_now
+      )
+      on conflict (user_id, local_id) do update set
+        semester_id = excluded.semester_id,
+        name = excluded.name,
+        credits = excluded.credits,
+        grade = excluded.grade,
+        is_non_gpa = excluded.is_non_gpa,
+        order_index = excluded.order_index,
+        updated_at = v_now;
+
+      v_course_index := v_course_index + 1;
+    end loop;
+
+    v_sem_index := v_sem_index + 1;
+  end loop;
+
+  -- 3. Prune deleted courses & semesters atomically
+  if coalesce(array_length(v_keep_course_ids, 1), 0) = 0 then
+    delete from public.course_records where user_id = v_user_id;
+  else
+    delete from public.course_records
+    where user_id = v_user_id and not (local_id = any(v_keep_course_ids));
+  end if;
+
+  if coalesce(array_length(v_keep_sem_ids, 1), 0) = 0 then
+    delete from public.semester_records where user_id = v_user_id;
+  else
+    delete from public.semester_records
+    where user_id = v_user_id and not (local_id = any(v_keep_sem_ids));
+  end if;
+end;
+$$;
